@@ -85,7 +85,19 @@ class TestAppMounting(ServerTestBase):
             response.set_cookie('b', 'b')
         self.app.mount('/test/', self.subapp)
         c = self.urlopen('/test/cookie')['header']['Set-Cookie']
-        self.assertEqual(['a=a', 'b=b'], list(sorted(c.split(', '))))
+        self.assertEqual(['a__test=a; Path=/test/',
+                          'b__test=b; Path=/test/'],
+                         list(sorted(c.split(', '))))
+
+    def test_mount_cookie_scope_normalized(self):
+        @self.subapp.route('/cookie')
+        def test_cookie():
+            response.set_cookie('a', 'a')
+        # Extra and missing trailing slashes normalize to the same scope.
+        self.assertEqual('/test', bottle.normalize_mount_scope('/test//'))
+        self.app.mount('/test/', self.subapp)
+        c = self.urlopen('/test/cookie')['header']['Set-Cookie']
+        self.assertEqual('a__test=a; Path=/test/', c)
 
     def test_mount_wsgi_ctype_bug(self):
         status = {}

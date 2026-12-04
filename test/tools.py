@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 from __future__ import with_statement
+import atexit
 import os
+import shutil
+import tempfile
 
 import bottle
 import sys
@@ -14,6 +17,20 @@ import mimetypes
 import uuid
 
 from bottle import tob, BytesIO
+
+# Isolate the mount scope registry from the real default location while the
+# test suite runs, regardless of whether pytest or plain unittest is used.
+_TEST_MOUNT_REGISTRY_DIR = tempfile.mkdtemp(prefix='bottle-test-mount-')
+os.environ.setdefault(
+    'BOTTLE_MOUNT_REGISTRY',
+    os.path.join(_TEST_MOUNT_REGISTRY_DIR, 'registry.json'))
+
+
+def _cleanup_test_mount_registry():
+    shutil.rmtree(_TEST_MOUNT_REGISTRY_DIR, ignore_errors=True)
+
+
+atexit.register(_cleanup_test_mount_registry)
 
 
 def warn(msg):

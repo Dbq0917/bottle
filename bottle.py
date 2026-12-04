@@ -69,7 +69,14 @@ if __name__ == '__main__':
 ###############################################################################
 
 import base64, codecs, calendar, email.utils, functools, hmac, itertools, \
-    mimetypes, os, re, tempfile, threading, time, warnings, weakref, hashlib
+    mimetypes, os, re, tempfile, threading, time, warnings, weakref, hashlib, json
+
+from contextlib import contextmanager
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 from types import FunctionType
 from datetime import date as datedate, datetime, timedelta
@@ -579,6 +586,268 @@ class Route:
 ###############################################################################
 
 
+def normalize_mount_scope(prefix):
+    """ Normalize a mount prefix into a canonical mount scope.
+
+        Extra leading or trailing slashes are ignored, so ``/foo/``,
+        ``/foo`` and ``/foo//`` all map to the same scope ``/foo``. The root
+        scope (an empty mount prefix) is represented by an empty string.
+    """
+    if not prefix:
+        return ''
+    segments = [segment for segment in str(prefix).split('/') if segment]
+    return '/' + '/'.join(segments) if segments else ''
+
+
+def _scoped_cookie_name(name, scope):
+    """ Cookie name used within a (non-root) mount scope. """
+    marker = scope.strip('/').replace('/', '__')
+    return '%s__%s' % (name, marker)
+
+
+class MountScopeRegistry:
+    """ Persistent registry for mount scopes, rename aliases and legacy
+        cookie claims.
+
+        The registry state lives in a JSON file so that it survives process
+        restarts. All writes are atomic (temp file + rename) and guarded by
+        an advisory file lock, which guarantees that two processes cannot
+        claim the same legacy (un-prefixed) cookie for different mount
+        scopes. A corrupted or truncated registry file is replaced
+        automatically instead of taking the application down.
+
+        Stored state:
+
+        * ``scopes`` maps a canonical mount scope to a list of scope names
+          that used to serve the same mount point (rename history).
+        * ``aliases`` is the reverse mapping used to resolve a renamed
+          prefix back to the current scope.
+        * ``claims`` maps a legacy cookie name to the single mount scope
+          that is allowed to adopt it.
+    """
+
+    @staticmethod
+    def _default_registry_path():
+        # Per-process directory: separate worker processes never share state
+        # by accident, while threads within one process still cooperate via
+        # the cached singleton. Configure an explicit shared path (config or
+        # BOTTLE_MOUNT_REGISTRY) for cross-process coordination.
+        directory = os.path.join(tempfile.gettempdir(),
+                                 'bottle-mount-scopes', str(os.getpid()))
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        except OSError:
+            directory = tempfile.mkdtemp(prefix='bottle-mount-')
+        return os.path.join(directory, 'registry.json')
+
+    _instances = {}
+    _instances_lock = threading.Lock()
+
+    def __init__(self, path=None):
+        if path is None:
+            path = os.environ.get('BOTTLE_MOUNT_REGISTRY') \
+                or self._default_registry_path()
+        self.path = path
+        self._memory = not bool(self.path)
+        self._lock = threading.RLock()
+        self._state = {'scopes': {}, 'aliases': {}, 'claims': {}}
+        if not self._memory:
+            self._load()
+
+    @classmethod
+    def get(cls, path=None):
+        """ Return a shared registry for the given path. """
+        if path is None:
+            path = os.environ.get('BOTTLE_MOUNT_REGISTRY') \
+                or cls._default_registry_path()
+        key = os.path.abspath(path) if path else ''
+        with cls._instances_lock:
+            registry = cls._instances.get(key)
+            if registry is None:
+                registry = cls(key)
+                cls._instances[key] = registry
+            return registry
+
+    @contextmanager
+    def _file_lock(self):
+        if self._memory or fcntl is None:
+            with self._lock:
+                yield
+            return
+        with self._lock:
+            # A dedicated lock file serializes access across processes:
+            # every process locks the same inode, whereas separate handles on
+            # the data file itself would not provide mutual exclusion.
+            with self._lock_file() as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    self._load_locked()
+                    yield
+                    self._save_locked()
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def _lock_file(self):
+        lock_path = self.path + '.lock'
+        directory = os.path.dirname(os.path.abspath(lock_path)) or '.'
+        os.makedirs(directory, exist_ok=True)
+        return open(lock_path, 'a+')
+
+    def _load_locked(self):
+        try:
+            with open(self.path, 'r', encoding='utf8') as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict):
+                raise ValueError('registry root must be an object')
+            state = {'scopes': {}, 'aliases': {}, 'claims': {}}
+            for key in state:
+                value = data.get(key, {})
+                if not isinstance(value, dict):
+                    raise ValueError('registry section %r must be an object'
+                                     % key)
+                state[key] = {str(k): self._sanitize(key, v)
+                              for k, v in value.items()}
+            self._state = state
+        except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError):
+            # Corrupted or unreadable registry: start fresh and let the next
+            # write replace the broken file.
+            self._state = {'scopes': {}, 'aliases': {}, 'claims': {}}
+
+    @staticmethod
+    def _sanitize(section, value):
+        if section == 'scopes':
+            if not isinstance(value, list):
+                raise ValueError('scope entry must be a list')
+            return [str(item) for item in value]
+        return str(value)
+
+    def _load(self):
+        if self._memory:
+            return
+        with self._lock:
+            self._load_locked()
+
+    def _save_locked(self):
+        directory = os.path.dirname(os.path.abspath(self.path)) or '.'
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix='.bottle-mount-', dir=directory)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf8') as handle:
+                json.dump(self._state, handle, indent=2, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def register(self, scope, aliases=()):
+        """ Remember a mount scope and any prefixes it was known by before.
+
+            ``aliases`` allows existing sessions to keep working after a
+            mount point was renamed. Each alias is normalized the same way
+            as the canonical scope.
+        """
+        scope = normalize_mount_scope(scope)
+        if not scope:
+            return scope
+        alias_scopes = []
+        for alias in aliases:
+            alias = normalize_mount_scope(alias)
+            if alias and alias != scope and alias not in alias_scopes:
+                alias_scopes.append(alias)
+        with self._file_lock():
+            known = self._state['scopes'].setdefault(scope, [])
+            for alias in alias_scopes:
+                self._state['aliases'][alias] = scope
+                if alias not in known:
+                    known.append(alias)
+        return scope
+
+    def resolve(self, scope):
+        """ Resolve a (possibly renamed) scope to its current canonical name.
+            Alias chains are followed until a stable scope is reached. """
+        scope = normalize_mount_scope(scope)
+        seen = set()
+        with self._lock:
+            aliases = self._state['aliases']
+            while scope and scope not in seen:
+                seen.add(scope)
+                target = aliases.get(scope)
+                if not target:
+                    break
+                scope = target
+        return scope
+
+    def claim(self, cookie_name, scope):
+        """ Atomically claim a legacy cookie for a mount scope.
+
+            Returns the owning scope. If another scope already claimed the
+            cookie (in this or another process), that existing owner wins and
+            the claim is not overwritten.
+        """
+        scope = normalize_mount_scope(scope)
+        cookie_name = str(cookie_name)
+        with self._file_lock():
+            owner = self._state['claims'].get(cookie_name)
+            if owner is None:
+                if not scope:
+                    return ''
+                self._state['claims'][cookie_name] = scope
+                owner = scope
+            return owner
+
+    def claimant(self, cookie_name):
+        """ Return the scope that claimed a legacy cookie, or ``None``. """
+        with self._lock:
+            return self._state['claims'].get(str(cookie_name))
+
+    def scope_names(self, scope):
+        """ All scope names that identify the same mount point.
+
+            The canonical current scope comes first, followed by the
+            historical names recorded when the mount point was renamed.
+
+            The persisted file is re-read under the lock first, so rename
+            mappings written by another process after this registry instance
+            was created are still observed. """
+        scope = normalize_mount_scope(scope)
+        if not scope:
+            return []
+        if self._memory or fcntl is None:
+            with self._lock:
+                return self._scope_names_locked(scope)
+        with self._lock:
+            with self._lock_file() as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+                try:
+                    self._load_locked()
+                    return self._scope_names_locked(scope)
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def _scope_names_locked(self, scope):
+        names = [scope]
+        for alias in self._state['scopes'].get(scope, []):
+            if alias not in names:
+                names.append(alias)
+        return names
+
+    def reset(self):
+        """ Drop all registered state (mainly useful for tests). """
+        with self._file_lock():
+            self._state = {'scopes': {}, 'aliases': {}, 'claims': {}}
+            if not self._memory:
+                for path in (self.path, self.path + '.lock'):
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+
+
 class Bottle:
     """ Each Bottle object represents a single, distinct web application and
         consists of routes, callbacks, plugins, resources and configuration.
@@ -593,6 +862,10 @@ class Bottle:
         cfg = ConfigDict()
         cfg._define('catchall', default=True, filter=bool,
             help="Catch all unhandled exceptions and display an error page.")
+        cfg._define('mount.registry_path',
+            default=os.environ.get('BOTTLE_MOUNT_REGISTRY') or None,
+            help="Path of the JSON file storing mount scope aliases and "
+                 "legacy cookie claims so they survive process restarts.")
         return cfg
 
     def __init__(self, **kwargs):
@@ -677,9 +950,14 @@ class Bottle:
         if not segments:
             raise ValueError('WSGI applications cannot be mounted to "/".')
         path_depth = len(segments)
+        scope = normalize_mount_scope(prefix)
+        registry_path = options.pop('registry_path',
+                                    self.config.get('mount.registry_path'))
 
         def mountpoint_wrapper():
             try:
+                request.environ['bottle.mount_scope'] = scope
+                request.environ['bottle.mount_registry'] = registry_path
                 request.path_shift(path_depth)
                 rs = HTTPResponse([])
 
@@ -724,11 +1002,21 @@ class Bottle:
                  "Consider adding an explicit redirect from '/prefix' to '/prefix/' in the parent application.")
             return self._mount_wsgi(prefix, app, **options)
 
+        scope = normalize_mount_scope(prefix)
+        registry_path = self.config.get('mount.registry_path')
+
         self._mounts.append(app)
         app.config['_mount.prefix'] = prefix
         app.config['_mount.app'] = self
+        app.config['_mount.scope'] = scope
+        app.config['_mount.registry_path'] = registry_path
         for route in app.routes:
+            child_scope = route.config.get('mount.scope')
+            route_scope = normalize_mount_scope(
+                scope + '/' + child_scope) if child_scope else scope
             route.rule = prefix + route.rule.lstrip('/')
+            route.config['mount.scope'] = route_scope
+            route.config['mount.registry_path'] = registry_path
             self.add_route(route)
 
     def mount(self, prefix, app, **options):
@@ -739,6 +1027,10 @@ class Bottle:
 
             :param prefix: path prefix or `mount-point`.
             :param app: an instance of :class:`Bottle` or a WSGI application.
+            :param aliases: optional list of prefixes this mount point was
+                previously reachable under. Sessions created under an old
+                prefix keep working after the mount point is renamed. The
+                mapping is stored in the mount scope registry.
 
             Plugins from the parent application are not applied to the routes
             of the mounted child application. If you need plugins in the child
@@ -756,9 +1048,17 @@ class Bottle:
         if not prefix.startswith('/'):
             raise ValueError("Prefix must start with '/'")
 
+        aliases = options.pop('aliases', ())
+        scope = normalize_mount_scope(prefix)
+        if scope:
+            registry_path = options.pop('registry_path',
+                                        self.config.get('mount.registry_path'))
+            MountScopeRegistry.get(registry_path).register(scope, aliases)
+
         if isinstance(app, Bottle):
             return self._mount_app(prefix, app, **options)
         else:
+            options['registry_path'] = registry_path if scope else None
             return self._mount_wsgi(prefix, app, **options)
 
     def merge(self, routes):
@@ -951,6 +1251,11 @@ class Bottle:
                 route, args = self.router.match(environ)
                 environ['route.handle'] = route
                 environ['bottle.route'] = route
+                scope = route.config.get('mount.scope')
+                if scope:
+                    environ['bottle.mount_scope'] = scope
+                    environ['bottle.mount_registry'] = route.config.get(
+                        'mount.registry_path')
                 environ['route.url_args'] = args
                 out = route.call(**args)
             except HTTPResponse as E:
@@ -1173,8 +1478,30 @@ class BaseRequest:
         """ Return the content of a cookie. To read a `Signed Cookie`, the
             `secret` must match the one used to create the cookie (see
             :meth:`Response.set_cookie <BaseResponse.set_cookie>`). If anything goes wrong (missing
-            cookie or wrong signature), return a default value. """
-        value = self.cookies.get(key)
+            cookie or wrong signature), return a default value.
+
+            Inside a mounted application the cookie name and path are scoped
+            to the normalized mount point, so cookies of different mount
+            points never collide. A legacy cookie stored under the un-scoped
+            name is adopted once, but only by the mount point that wins the
+            persistent claim kept in the :class:`MountScopeRegistry`; the
+            value is then re-issued under the scoped cookie name. """
+        scope = self.mount_scope
+        value = None
+        from_legacy = False
+        if scope:
+            registry = self.mount_registry()
+            scope_names = registry.scope_names(scope) if registry else [scope]
+            for candidate in scope_names:
+                value = self.cookies.get(_scoped_cookie_name(key, candidate))
+                if value is not None:
+                    from_legacy = candidate != scope
+                    break
+            if value is None and key in self.cookies and self._owns_legacy_cookie(key):
+                value = self.cookies.get(key)
+                from_legacy = True
+        else:
+            value = self.cookies.get(key)
         if secret:
             # See BaseResponse.set_cookie for details on signed cookies.
             if value and value.startswith('!') and '?' in value:
@@ -1183,9 +1510,29 @@ class BaseRequest:
                 if _lscmp(sig, base64.b64encode(hash)):
                     dst = pickle.loads(base64.b64decode(msg))
                     if dst and dst[0] == key:
-                        return dst[1]
+                        result = dst[1]
+                        if from_legacy:
+                            response.set_cookie(key, result, secret=secret,
+                                                digestmod=digestmod)
+                        return result
             return default
+        if from_legacy and value:
+            response.set_cookie(key, value)
         return value or default
+
+    def _owns_legacy_cookie(self, key):
+        """ Check whether the current mount scope may adopt a legacy cookie
+            written before mount-point scoping existed. The claim is
+            persisted and guarded by a file lock, so concurrent processes
+            cannot both adopt the same un-prefixed cookie. """
+        registry = self.mount_registry()
+        if registry is None:
+            return False
+        # claim() re-reads the persisted state under the file lock, so this
+        # decision is safe even if another process claimed the cookie after
+        # our in-memory snapshot was loaded.
+        owner = registry.claim(key, self.mount_scope)
+        return normalize_mount_scope(owner) == self.mount_scope
 
     @DictProperty('environ', 'bottle.request.query', read_only=True)
     def query(self):
@@ -1428,6 +1775,42 @@ class BaseRequest:
         """
         script, path = path_shift(self.environ.get('SCRIPT_NAME', '/'), self.path, shift)
         self['SCRIPT_NAME'], self['PATH_INFO'] = script, path
+
+    @property
+    def mount_scope(self):
+        """ Canonical mount scope of the current request.
+
+            Returns an empty string for requests handled by the root
+            application, and a slash-prefixed path such as ``/foo/bar`` for
+            requests served by a mounted application. Slash spelling is
+            normalized, so ``/foo`` and ``/foo/`` share the same scope.
+        """
+        scope = self.environ.get('bottle.mount_scope')
+        if scope is None:
+            scope = normalize_mount_scope(
+                self.environ.get('SCRIPT_NAME', ''))
+        return scope
+
+    @property
+    def mount_registry_path(self):
+        """ File path of the mount scope registry used for this request. """
+        return self.environ.get('bottle.mount_registry')
+
+    def mount_registry(self):
+        """ Return the :class:`MountScopeRegistry` associated with the
+            current request, or ``None`` for root-application requests. """
+        if not self.mount_scope:
+            return None
+        return MountScopeRegistry.get(self.mount_registry_path)
+
+    def scoped_cookie_name(self, name):
+        """ Cookie name visible to the browser for logical cookie ``name``
+            inside the current mount scope. Root-application cookies keep
+            their original name. """
+        scope = self.mount_scope
+        if not scope:
+            return name
+        return _scoped_cookie_name(name, scope)
 
     @property
     def content_length(self):
@@ -1797,6 +2180,14 @@ class BaseResponse:
             the content) and not copy-protected (the client can restore an old
             cookie). The main intention is to make pickling and unpickling
             save, not to store secret information at client side.
+
+            When called while handling a request to a mounted application,
+            the cookie name is extended with the normalized mount scope and
+            the cookie path defaults to that scope. Each mount point then
+            manages its own session cookies and cannot overwrite those of
+            another mount point or of the root application. An explicitly
+            supplied ``path`` always wins. Root-application cookies are
+            written exactly as before.
         """
         if not self._cookies:
             self._cookies = SimpleCookie()
@@ -1805,6 +2196,11 @@ class BaseResponse:
         # https://tools.ietf.org/html/draft-west-first-party-cookies-07#section-4.1
         if py < (3, 8, 0):
             Morsel._reserved.setdefault('samesite', 'SameSite')
+
+        scope = request.mount_scope
+        cookie_name = _scoped_cookie_name(name, scope) if scope else name
+        if scope and 'path' not in options:
+            options['path'] = scope + '/'
 
         if secret:
             if not isinstance(value, str):
@@ -1819,25 +2215,27 @@ class BaseResponse:
             raise TypeError('Secret key required for non-string cookies.')
 
         # Cookie size plus options must not exceed 4kb.
-        if len(name) + len(value) > 3800:
+        if len(cookie_name) + len(value) > 3800:
             raise ValueError('Content does not fit into a cookie.')
 
-        self._cookies[name] = value
+        self._cookies[cookie_name] = value
 
-        for key, value in options.items():
+        for option_key, option_value in options.items():
+            key = option_key
             if key in ('max_age', 'maxage'):  # 'maxage' variant added in 0.13
                 key = 'max-age'
-                if isinstance(value, timedelta):
-                    value = value.seconds + value.days * 24 * 3600
-            if key == 'expires':
-                value = http_date(value)
-            if key in ('same_site', 'samesite'):  # 'samesite' variant added in 0.13
-                key, value = 'samesite', (value or "none").lower()
-                if value not in ('lax', 'strict', 'none'):
+                if isinstance(option_value, timedelta):
+                    option_value = option_value.seconds + option_value.days * 24 * 3600
+            elif key == 'expires':
+                option_value = http_date(option_value)
+            elif key in ('same_site', 'samesite'):  # 'samesite' variant added in 0.13
+                key = 'samesite'
+                option_value = (option_value or "none").lower()
+                if option_value not in ('lax', 'strict', 'none'):
                     raise CookieError("Invalid value for SameSite")
-            if key in ('secure', 'httponly') and not value:
+            if key in ('secure', 'httponly') and not option_value:
                 continue
-            self._cookies[name][key] = value
+            self._cookies[cookie_name][key] = option_value
 
     def delete_cookie(self, key, **kwargs):
         """ Delete a cookie. Be sure to use the same `domain` and `path`

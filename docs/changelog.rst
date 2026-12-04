@@ -54,6 +54,18 @@ Release 0.14 (in development)
 .. rubric:: New features
 
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
+* Mounted applications now keep their session cookies separate. Cookies set
+  while handling a request below a mount point are stored under a
+  mount-scope-specific name and default to a cookie path limited to that
+  normalized mount prefix (``/foo`` and ``/foo/`` share one scope). The root
+  application and explicitly supplied cookie paths keep their previous
+  behavior. ``Bottle.mount()`` accepts an ``aliases`` argument listing old
+  prefixes, so sessions survive a rename. Legacy un-prefixed cookies are
+  adopted by exactly one mount point; the claim and the rename mapping are
+  kept in a persistent JSON registry (``mount.registry_path`` config or
+  ``BOTTLE_MOUNT_REGISTRY`` environment variable), are protected against
+  concurrent processes with a file lock and self-heal if the registry file
+  becomes corrupted.
 
 
 Release 0.13
