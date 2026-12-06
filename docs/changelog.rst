@@ -54,6 +54,7 @@ Release 0.14 (in development)
 .. rubric:: New features
 
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
+* Added :class:`bottle.ErrorPageStore`, a crash-safe shared store for the customizable error page. The page is persisted as JSON via atomic writes (a crash mid-write keeps the previous version), migrates legacy plain-text files automatically, quarantines unreadable documents instead of white-screening, caches renders with a stat/hash fast path, HTML-escapes all dynamic values and ships a feedback form on the default page. Configure the storage location with the ``error_page.path`` app config.
 
 
 Release 0.13

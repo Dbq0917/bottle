@@ -69,7 +69,8 @@ if __name__ == '__main__':
 ###############################################################################
 
 import base64, codecs, calendar, email.utils, functools, hmac, itertools, \
-    mimetypes, os, re, tempfile, threading, time, warnings, weakref, hashlib
+    mimetypes, os, re, tempfile, threading, time, warnings, weakref, hashlib, \
+    contextlib
 
 from types import FunctionType
 from datetime import date as datedate, datetime, timedelta
@@ -620,6 +621,12 @@ class Bottle:
         self.routes = []  # List of installed :class:`Route` instances.
         self.router = Router()  # Maps requests to :class:`Route` instances.
         self.error_handler = {}
+        self.config._define(
+            'error_page.path', default='error-page.json',
+            help="Path of the shared, crash-safe error page document.")
+        #: Crash-safe, shared storage for the customizable error page.
+        self.error_page_store = ErrorPageStore(
+            self.config['error_page.path'])
 
         # Core plugins
         self.plugins = []  # List of installed plugins.
@@ -934,6 +941,13 @@ class Bottle:
         return decorator(callback) if callback else decorator
 
     def default_error_handler(self, res):
+        store = getattr(self, 'error_page_store', None)
+        if store is not None:
+            return tob(store.render(
+                status=res.status_code,
+                url=request.url,
+                message=str(res.body or ''),
+                traceback=res.traceback or ''))
         return tob(template(ERROR_PAGE_TEMPLATE, e=res, template_settings=dict(name='__ERROR_PAGE_TEMPLATE')))
 
     def _handle(self, environ):
@@ -4463,6 +4477,298 @@ cheetah_view = functools.partial(view, template_adapter=CheetahTemplate)
 jinja2_view = functools.partial(view, template_adapter=Jinja2Template)
 
 ###############################################################################
+# Error Page Storage ###########################################################
+###############################################################################
+
+#: User-editable fields stored in an error page document.
+ERROR_PAGE_FIELDS = ('title', 'message', 'template')
+ERROR_PAGE_DEFAULTS = {
+    'title': 'Error {{status}} {{status_text}}',
+    'message': '',
+    'template': '',
+}
+
+#: The template rendered when no usable stored page is available.
+DEFAULT_ERROR_PAGE_TEMPLATE = """<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">
+<html>
+    <head>
+        <title>{{title}}</title>
+        <meta charset="utf-8">
+        <style type="text/css">
+          html {background-color: #eee; font-family: sans-serif;}
+          body {background-color: #fff; border: 1px solid #ddd;
+                padding: 15px; margin: 15px;}
+          pre {background-color: #eee; border: 1px solid #ddd; padding: 5px;}
+          form {margin-top: 20px; padding-top: 15px; border-top: 1px solid #ddd;}
+          textarea {width: 90%; height: 80px;}
+        </style>
+    </head>
+    <body>
+        <h1>{{title}}</h1>
+        <p>Sorry, the requested URL <tt>{{url}}</tt> caused an error:</p>
+        <pre>{{message}}</pre>
+        %if traceback:
+          <h2>Traceback:</h2>
+          <pre>{{traceback}}</pre>
+        %end
+        <form method="post" action="/_error_feedback">
+            <h2>Report this error</h2>
+            <input type="hidden" name="status" value="{{status}}">
+            <input type="hidden" name="url" value="{{url}}">
+            <p><textarea name="feedback" required
+                        placeholder="What were you trying to do?"></textarea></p>
+            <p><button type="submit">Send feedback</button></p>
+        </form>
+    </body>
+</html>
+"""
+
+
+class ErrorPageStore:
+    """ Crash-safe, shared storage for a customizable error page.
+
+    The page is stored as a small JSON document on disk so that several
+    processes or nodes sharing the same filesystem always render the same
+    page. Writes are atomic (temp file + ``os.replace``), so a crash mid-write
+    can never truncate the active document: the previous page stays in place.
+
+    Legacy plain-text files containing only a template string are read and
+    migrated transparently. Documents that cannot be parsed or normalized are
+    moved into a quarantine directory and the default page is used instead,
+    so one broken file never takes down error rendering.
+
+    Parsed pages are cached in memory. A cheap file-stat check skips work on
+    the common path; when the stats are ambiguous the raw bytes are hashed
+    instead of re-parsing the document, so the steady state stays fast even
+    under heavy error traffic.
+    """
+
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        self.quarantine_dir = self.path + '.quarantine'
+        self._lock = thread.allocate_lock()
+        self._quarantine_lock = thread.allocate_lock()
+        self._cache_signature = None
+        self._cache_digest = None
+        self._cache_data = None
+        self._quarantine_counter = 0
+
+    # -- public API -------------------------------------------------------
+
+    def _signature(self):
+        stat = os.stat(self.path)
+        return stat.st_mtime_ns, stat.st_size
+
+    @staticmethod
+    def _version_of(data):
+        version = data.get('version', 0) if data else 0
+        return version if isinstance(version, int) and not isinstance(
+            version, bool) and version >= 0 else 0
+
+    def load(self):
+        """ Return the stored page as a normalized dict.
+
+        Missing or unreadable storage yields the default page. The result is
+        cached: a stat comparison handles the hot path without disk reads,
+        and a content hash resolves ambiguous stat changes.
+        """
+        try:
+            signature = self._signature()
+        except OSError:
+            with self._lock:
+                self._cache_signature = None
+                self._cache_digest = None
+                self._cache_data = self._default_data()
+                return dict(self._cache_data)
+
+        with self._lock:
+            # Fast path: unchanged stats mean unchanged content, so no disk
+            # read and no parsing happen on the hot request path at all.
+            if self._cache_data is not None \
+                    and signature == self._cache_signature:
+                return dict(self._cache_data)
+            raw_bytes = self._read_bytes()
+            if raw_bytes is None:
+                self._cache_signature = None
+                self._cache_digest = None
+                self._cache_data = self._default_data()
+                return dict(self._cache_data)
+            digest = hashlib.sha256(raw_bytes).digest()
+            # Slow path after a stat change: an unchanged hash means the file
+            # was rewritten with identical content, while a changed hash
+            # forces a reload even when size and timestamp coincide.
+            if (self._cache_data is not None
+                    and digest == self._cache_digest):
+                self._cache_signature = signature
+                return dict(self._cache_data)
+            data, effective_bytes = self._normalize_bytes(raw_bytes)
+            self._cache_signature = signature
+            self._cache_digest = hashlib.sha256(effective_bytes).digest()
+            self._cache_data = data
+            return dict(data)
+
+    def save(self, title=None, message=None, template=None):
+        """ Persist a new page version atomically and refresh the cache. """
+        data = self._normalize({
+            'title': title,
+            'message': message,
+            'template': template,
+        })
+        with self._lock:
+            data['version'] = self._version_of(self._cache_data) + 1
+            raw = json_dumps(data, ensure_ascii=False, indent=2)
+            self._atomic_write(raw)
+            self._cache_signature = self._signature()
+            self._cache_digest = hashlib.sha256(tob(raw)).digest()
+            self._cache_data = data
+        return dict(data)
+
+    def render(self, status, url, message='', traceback=''):
+        """ Render the stored page for an error response.
+
+        All dynamic values are passed through the template engine's HTML
+        escaping, so user-controlled content cannot break the layout.
+        """
+        data = self.load()
+        status_text = HTTP_CODES.get(status, 'Error')
+        context = {
+            'status': status,
+            'status_text': status_text,
+            'url': url,
+            'title': self._expand(data['title'], status, status_text),
+            'message': message or data['message'],
+            'traceback': traceback,
+        }
+        source = data['template'] or DEFAULT_ERROR_PAGE_TEMPLATE
+        try:
+            return template(source, **context)
+        except Exception:
+            return template(DEFAULT_ERROR_PAGE_TEMPLATE, **context)
+
+    def reset(self):
+        """ Drop the in-memory cache (mainly useful for tests). """
+        with self._lock:
+            self._cache_signature = None
+            self._cache_digest = None
+            self._cache_data = None
+
+    # -- internals --------------------------------------------------------
+
+    @staticmethod
+    def _default_data():
+        data = {
+            'title': ERROR_PAGE_DEFAULTS['title'],
+            'message': ERROR_PAGE_DEFAULTS['message'],
+            'template': ERROR_PAGE_DEFAULTS['template'],
+        }
+        data['version'] = 0
+        return data
+
+    @staticmethod
+    def _expand(value, status, status_text=''):
+        if value is None:
+            return ERROR_PAGE_DEFAULTS['title']
+        return str(value) \
+            .replace('{{status_text}}', str(status_text)) \
+            .replace('{{status}}', str(status))
+
+    def _normalize(self, raw):
+        """ Fill missing/invalid fields with defaults. Raises TypeError or
+            ValueError when the document itself is unusable. """
+        if not isinstance(raw, dict):
+            raise TypeError('error page document must be an object')
+        data = self._default_data()
+        for field in ERROR_PAGE_FIELDS:
+            value = raw.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ValueError('field %r must be a string' % field)
+            data[field] = value
+        version = raw.get('version', 0)
+        if isinstance(version, bool) or not isinstance(version, int) \
+                or version < 0:
+            raise ValueError('field %r must be a non-negative integer'
+                             % 'version')
+        data['version'] = version
+        return data
+
+    def _read_bytes(self):
+        try:
+            with open(self.path, 'rb') as handle:
+                return handle.read()
+        except OSError:
+            return None
+
+    def _normalize_bytes(self, raw_bytes):
+        try:
+            text = raw_bytes.decode('utf-8')
+        except UnicodeDecodeError as error:
+            self._quarantine(raw_bytes, error)
+            return self._default_data(), raw_bytes
+
+        stripped = text.lstrip()
+
+        # Legacy versions stored the template as plain text instead of JSON.
+        if not stripped or stripped[0] not in '{[':
+            data = self._default_data()
+            data['template'] = text
+            migrated = json_dumps(data, ensure_ascii=False, indent=2)
+            self._atomic_write(migrated)
+            return data, tob(migrated)
+
+        try:
+            document = json_lds(text)
+            return self._normalize(document), raw_bytes
+        except (ValueError, TypeError) as error:
+            self._quarantine(raw_bytes, error)
+            return self._default_data(), raw_bytes
+
+    def _atomic_write(self, text):
+        directory = os.path.dirname(self.path) or '.'
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix='.error-page-', suffix='.tmp', dir=directory)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.path)
+            # Guarantee a strictly advancing mtime even on filesystems with
+            # coarse timestamp granularity, so other nodes notice the change
+            # through the cheap stat-based fast path.
+            now = time.time_ns()
+            try:
+                previous = os.stat(self.path).st_mtime_ns
+            except OSError:
+                previous = 0
+            os.utime(self.path, ns=(max(now, previous + 1),
+                                    max(now, previous + 1)))
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+
+    def _quarantine(self, raw_bytes, error):
+        """ Keep a copy of a broken document without affecting other state. """
+        with contextlib.suppress(OSError):
+            os.makedirs(self.quarantine_dir, exist_ok=True)
+            with self._quarantine_lock:
+                self._quarantine_counter += 1
+                sequence = self._quarantine_counter
+            stamp = '%s-%d-%d' % (
+                datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f'),
+                os.getpid(), sequence)
+            target = os.path.join(self.quarantine_dir,
+                                  'corrupt-%s.error-page' % stamp)
+            with contextlib.suppress(OSError):
+                with open(target, 'wb') as handle:
+                    handle.write(raw_bytes)
+                with open(target + '.reason', 'w', encoding='utf-8') as handle:
+                    handle.write('%s: %s\n' % (type(error).__name__, error))
+
+###############################################################################
 # Constants and Globals ########################################################
 ###############################################################################
 
@@ -4488,16 +4794,19 @@ ERROR_PAGE_TEMPLATE = """
     <html>
         <head>
             <title>Error: {{e.status}}</title>
+            <meta charset="utf-8">
             <style type="text/css">
               html {background-color: #eee; font-family: sans-serif;}
               body {background-color: #fff; border: 1px solid #ddd;
                     padding: 15px; margin: 15px;}
               pre {background-color: #eee; border: 1px solid #ddd; padding: 5px;}
+              form {margin-top: 20px; padding-top: 15px; border-top: 1px solid #ddd;}
+              textarea {width: 90%%; height: 80px;}
             </style>
         </head>
         <body>
             <h1>Error: {{e.status}}</h1>
-            <p>Sorry, the requested URL <tt>{{repr(request.url)}}</tt>
+            <p>Sorry, the requested URL <tt>{{request.url}}</tt>
                caused an error:</p>
             <pre>{{e.body}}</pre>
             %%if DEBUG and e.exception:
@@ -4513,6 +4822,14 @@ ERROR_PAGE_TEMPLATE = """
               <h2>Traceback:</h2>
               <pre>{{e.traceback}}</pre>
             %%end
+            <form method="post" action="/_error_feedback">
+                <h2>Report this error</h2>
+                <input type="hidden" name="status" value="{{e.status}}">
+                <input type="hidden" name="url" value="{{request.url}}">
+                <p><textarea name="feedback" required
+                            placeholder="What were you trying to do?"></textarea></p>
+                <p><button type="submit">Send feedback</button></p>
+            </form>
         </body>
     </html>
 %%except ImportError:
