@@ -214,6 +214,47 @@ HTTP utilities
 .. autodata:: HTTP_CODES
   :no-value:
 
+Whole-page caching
+==================
+
+The page cache stores complete responses on a shared filesystem.  It is
+designed for template-rendered section and article pages that are expensive to
+render but safe to reuse.  A cache entry records the response status, headers,
+body and a fingerprint of the template that produced it.  Writes are atomic,
+so an interrupted write leaves the previous page usable, and cache misses for
+one key are serialized across worker processes.
+
+Install the plugin for routes that use Bottle's template facilities::
+
+   from bottle import PageCachePlugin
+
+   app.install(PageCachePlugin(path='/shared/bottle-page-cache'))
+
+Without an explicit ``path`` the cache uses the directory named by the
+``BOTTLE_PAGE_CACHE`` environment variable, or ``bottle-page-cache`` inside
+the system temporary directory.  Point all workers and nodes at the same
+directory (for example a mounted volume) when they must share pages.
+
+GET and HEAD routes are cached by default.  Use ``cache=False`` on a route to
+disable caching, ``cache_ttl`` to expire an entry, ``cache_vary`` to include
+request parameters in the key, and ``cache_template`` when the handler renders
+through something other than the ``template`` route option.  Requests
+carrying authentication data and responses containing one-time form
+credentials (CSRF tokens, password inputs, ``Set-Cookie`` and similar) are
+always rendered live.
+
+.. autoclass:: PageCache
+   :members:
+
+.. autoclass:: PageCacheEntry
+   :members:
+
+.. autoclass:: PageCachePlugin
+   :members:
+
+.. autoclass:: PageCacheMiddleware
+   :members:
+
 Misc utilities
 ==============
 
@@ -228,4 +269,4 @@ Misc utilities
 .. autofunction:: load
 
 .. autofunction:: load_app
-   
+

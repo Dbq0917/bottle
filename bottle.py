@@ -68,8 +68,19 @@ if __name__ == '__main__':
 # Imports and Helpers used everywhere else #####################################
 ###############################################################################
 
-import base64, codecs, calendar, email.utils, functools, hmac, itertools, \
-    mimetypes, os, re, tempfile, threading, time, warnings, weakref, hashlib
+import base64, codecs, calendar, contextlib, email.utils, functools, hmac, \
+    itertools, json, mimetypes, os, re, tempfile, threading, time, warnings, \
+    weakref, hashlib
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not available on Windows
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - not available on POSIX
+    msvcrt = None
 
 from types import FunctionType
 from datetime import date as datedate, datetime, timedelta
@@ -86,7 +97,7 @@ py = sys.version_info
 
 import http.client as httplib
 import _thread as thread
-from urllib.parse import urljoin, SplitResult as UrlSplitResult
+from urllib.parse import urljoin, SplitResult as UrlSplitResult, parse_qsl
 from urllib.parse import urlencode, quote as urlquote, unquote as urlunquote
 from http.cookies import SimpleCookie, Morsel, CookieError
 from collections.abc import MutableMapping as DictMixin
@@ -4461,6 +4472,1319 @@ def view(tpl_name, **defaults):
 mako_view = functools.partial(view, template_adapter=MakoTemplate)
 cheetah_view = functools.partial(view, template_adapter=CheetahTemplate)
 jinja2_view = functools.partial(view, template_adapter=Jinja2Template)
+
+###############################################################################
+# Whole-page cache ###########################################################
+###############################################################################
+
+#: Field names that almost certainly carry a one-time or per-user credential.
+#: Pages containing any of these in a form field, cookie or request parameter
+#: are never stored as whole pages.
+PAGE_CACHE_CREDENTIAL_NAMES = (
+    '_csrf', 'access_key', 'access_token', 'api_key', 'asp.net_sessionid',
+    'auth', 'authenticity_token', 'authorization', 'captcha', 'code',
+    'credential', 'csrf', 'csrf_token', 'csrfmiddlewaretoken',
+    'download_token', 'jsessionid', 'laravel_session', 'nonce', 'one_time',
+    'one-time', 'otp', 'passwd', 'password', 'phpsessid', 'remember_token',
+    'secret', 'session', 'session_id', 'sessionid', 'sid', 'signature', 'sig',
+    'state', 'ticket', 'token', 'verification', 'verify', 'xsrf',
+    'xsrf_token',
+)
+
+_page_cache_credential_re = re.compile(
+    r'(?:^|[_\W])(?:%s)(?:$|[_\W])' % '|'.join(
+        re.escape(name.replace('-', '_'))
+        for name in PAGE_CACHE_CREDENTIAL_NAMES),
+    re.IGNORECASE)
+_page_cache_form_tag_re = re.compile(
+    r'<(?:input|meta|form)\b[^>]*>', re.IGNORECASE | re.DOTALL)
+_page_cache_attr_re = re.compile(
+    r'''\b(?P<name>[a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*
+        (?:"(?P<double>[^"]*)"|'(?P<single>[^']*)'|(?P<bare>[^\s>]+))''',
+    re.VERBOSE | re.DOTALL)
+
+
+def _page_cache_name_is_private(name):
+    """ Return true if *name* looks like a one-time credential. """
+    if not name:
+        return False
+    value = str(name).strip().lower().replace('-', '_')
+    if value in PAGE_CACHE_CREDENTIAL_NAMES:
+        return True
+    return bool(_page_cache_credential_re.search(value))
+
+
+def _page_cache_headers_are_private(headers):
+    """ Inspect response headers for data that must never be replayed. """
+    cache_control = ''
+    vary = ''
+    for name, value in headers:
+        lname = str(name).lower()
+        lvalue = str(value).lower()
+        if lname == 'set-cookie':
+            return True
+        if lname in ('location', 'refresh') \
+                and _page_cache_credential_re.search(lvalue):
+            return True
+        if lname == 'cache-control':
+            cache_control = lvalue
+        elif lname == 'vary':
+            vary = lvalue
+    if 'no-store' in cache_control or 'private' in cache_control \
+            or 'no-cache' in cache_control:
+        return True
+    if vary:
+        for item in vary.split(','):
+            item = item.strip().lower()
+            if item and item not in ('accept-encoding',):
+                return True
+    return False
+
+
+def _page_cache_body_is_private(body_bytes):
+    """ Return true for forms or pages that carry per-request credentials.
+
+    A form with a hidden one-time token, a password input or a credential
+    value in the body must be rendered again for every request.  Returning
+    the cached copy would hand a visitor a token that is already expired.
+    """
+    if not body_bytes:
+        return False
+    try:
+        text = body_bytes.decode('utf8')
+    except UnicodeDecodeError:
+        text = body_bytes.decode('utf8', 'replace')
+
+    if '<form' in text.lower() and _page_cache_credential_re.search(text):
+        return True
+
+    for match in _page_cache_form_tag_re.finditer(text):
+        tag = match.group(0)
+        attrs = {}
+        for attr in _page_cache_attr_re.finditer(tag):
+            name = attr.group('name').lower()
+            value = attr.group('double') if attr.group('double') is not None \
+                else attr.group('single') if attr.group('single') is not None \
+                else attr.group('bare') or ''
+            attrs[name] = value
+
+        if attrs.get('type', '').lower() == 'password':
+            return True
+        if _page_cache_name_is_private(attrs.get('name')) \
+                or _page_cache_name_is_private(attrs.get('property')):
+            return True
+        if _page_cache_name_is_private(attrs.get('id')) \
+                and match.group(0).lstrip().lower().startswith('<meta'):
+            return True
+        if match.group(0).lstrip().lower().startswith('<form') \
+                and _page_cache_credential_re.search(
+                    attrs.get('action', '') + ' ' + attrs.get('method', '')):
+            return True
+
+    # A credential value that was supplied with this request must not be
+    # embedded in a page that is later replayed to a different visitor.
+    return bool(_page_cache_credential_re.search(text)) and \
+        bool(re.search(r'(?:type|name)\s*=\s*["\']?(?:hidden|csrf)',
+                       text, re.IGNORECASE))
+
+
+def _page_cache_request_is_private(environ):
+    """ Return true if the request itself carries a credential. """
+    if environ.get('HTTP_AUTHORIZATION') or environ.get('REMOTE_USER') \
+            or environ.get('AUTH_TYPE'):
+        return True
+
+    for name, value in parse_qsl(environ.get('QUERY_STRING', ''),
+                                 keep_blank_values=True):
+        if _page_cache_name_is_private(name):
+            return True
+
+    cookie_header = environ.get('HTTP_COOKIE', '')
+    for part in cookie_header.split(';'):
+        name = part.split('=', 1)[0].strip()
+        if _page_cache_name_is_private(name):
+            return True
+
+    for key, value in environ.items():
+        if not key.startswith('HTTP_'):
+            continue
+        name = key[5:].replace('_', '-')
+        if _page_cache_name_is_private(name):
+            return True
+    return False
+
+
+def _page_cache_stable(value):
+    """ Stable text representation used for hashing cache keys. """
+    return json.dumps(value, sort_keys=True, ensure_ascii=False,
+                      separators=(',', ':'), default=str)
+
+
+def page_template_fingerprint(template, lookup=None):
+    """ Return a stable fingerprint for a template name, path or adapter.
+
+    The file content is hashed (not just mtime/size), so two instances that
+    share the same template file always agree on whether a cached page is old.
+    Strings that do not resolve to a file are treated as literal versions or
+    inline template sources.
+    """
+    if template is None:
+        return ''
+    if isinstance(template, BaseTemplate):
+        source = template.source
+        filename = getattr(template, 'filename', None)
+        if filename and not source:
+            try:
+                with open(filename, 'rb') as handle:
+                    source = handle.read()
+            except OSError:
+                source = filename
+        settings = getattr(template, 'settings', {}) or {}
+        return 'template:%s:%s' % (
+            hashlib.sha256(tob(source or '')).hexdigest(),
+            hashlib.sha256(tob(_page_cache_stable(settings))).hexdigest())
+    if isinstance(template, (list, tuple, set)):
+        parts = [page_template_fingerprint(item, lookup=lookup)
+                 for item in template]
+        return 'templates:%s' % hashlib.sha256(
+            tob(_page_cache_stable(parts))).hexdigest()
+    if isinstance(template, dict):
+        return 'templates:%s' % hashlib.sha256(
+            tob(_page_cache_stable(template))).hexdigest()
+    if callable(template):
+        try:
+            template = template()
+        except TypeError:
+            return 'callable:%s' % hashlib.sha256(
+                tob(repr(template))).hexdigest()
+        return page_template_fingerprint(template, lookup=lookup)
+
+    if isinstance(template, bytes):
+        return 'source:%s' % hashlib.sha256(template).hexdigest()
+
+    name = str(template)
+    filename = None
+    if os.path.isdir(name):
+        digest = hashlib.sha256()
+        for root, dirs, files in os.walk(name):
+            dirs.sort()
+            for filename in sorted(files):
+                path = os.path.join(root, filename)
+                rel = os.path.relpath(path, name).replace(os.sep, '/')
+                digest.update(tob(rel))
+                try:
+                    with open(path, 'rb') as handle:
+                        digest.update(handle.read())
+                except OSError:
+                    continue
+        return 'tree:%s' % digest.hexdigest()
+    if os.path.isfile(name):
+        filename = name
+    else:
+        lookup = lookup or TEMPLATE_PATH
+        try:
+            filename = BaseTemplate.search(name, lookup)
+        except Exception:
+            filename = None
+    if filename:
+        try:
+            with open(filename, 'rb') as handle:
+                return 'file:%s:%s' % (
+                    hashlib.sha256(handle.read()).hexdigest(),
+                    os.path.basename(filename))
+        except OSError:
+            pass
+    return 'source:%s' % hashlib.sha256(tob(name)).hexdigest()
+
+
+def _page_cache_view_template(callback, lookup=None):
+    """ Recover the template name from a plain ``@view(...)`` wrapper. """
+    closure = getattr(callback, '__closure__', None) or ()
+    strings = []
+    for cell in closure:
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            continue
+        if isinstance(value, str):
+            strings.append(value)
+    for value in strings:
+        try:
+            if os.path.isfile(value) or BaseTemplate.search(
+                    value, lookup or TEMPLATE_PATH):
+                return value
+        except Exception:
+            continue
+    return strings[0] if strings else None
+
+
+def _page_cache_template_for_route(route, default_lookup=None):
+    """ Template fingerprint configured for a route, if any. """
+    explicit = route.config.get('cache_template')
+    spec = explicit
+    if spec is None:
+        spec = route.config.get('template')
+
+    lookup = route.config.get('cache_template_lookup') \
+        or route.config.get('template_lookup') or default_lookup
+    if explicit is not None and isinstance(spec, (tuple, list)) \
+            and all(isinstance(item, str) for item in spec):
+        fingerprint = page_template_fingerprint(spec, lookup=lookup)
+    elif isinstance(spec, (tuple, list)) and spec \
+            and isinstance(spec[0], str):
+        name, options = spec[0], spec[1] if len(spec) > 1 else {}
+        fingerprint = page_template_fingerprint(name, lookup=lookup)
+        if options:
+            fingerprint += ':' + hashlib.sha256(
+                tob(_page_cache_stable(options))).hexdigest()
+    else:
+        fingerprint = page_template_fingerprint(spec, lookup=lookup)
+
+    version = route.config.get('cache_template_version') \
+        or route.config.get('template_version')
+    if version:
+        fingerprint += ':version:' + str(version)
+    if not fingerprint:
+        view_template = _page_cache_view_template(
+            route.callback, lookup=lookup)
+        if view_template:
+            fingerprint = page_template_fingerprint(
+                view_template, lookup=lookup)
+    return fingerprint
+
+
+def _page_cache_header_list(headers):
+    """ Normalize headers into a JSON-safe list of ``[name, value]`` pairs. """
+    if headers is None:
+        return []
+    if isinstance(headers, dict):
+        headers = headers.items()
+    result = []
+    skip = {'connection', 'keep-alive', 'proxy-authenticate',
+            'proxy-authorization', 'te', 'trailer', 'transfer-encoding',
+            'upgrade', 'content-length'}
+    for item in headers:
+        if isinstance(item, dict):
+            if 'name' not in item:
+                continue
+            name, value = item['name'], item.get('value', '')
+        else:
+            try:
+                name, value = item
+            except (TypeError, ValueError):
+                return None
+        name = str(name)
+        if name.lower() in skip:
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for value in values:
+            if isinstance(value, (bytes, bytearray)):
+                value = value.decode('latin1')
+            result.append([name, str(value)])
+    return result
+
+
+class PageCacheLockTimeout(BottleException):
+    """ Raised when another worker keeps a page-cache lock too long. """
+
+
+class PageCacheEntry(dict):
+    """ A normalized whole-page cache entry.
+
+    The object is a plain dictionary so applications can inspect or persist
+    it easily, but a few convenience properties decode the body and expose
+    it as an HTTP response.
+    """
+
+    @property
+    def body_bytes(self):
+        encoded = self.get('body_b64')
+        if encoded:
+            return base64.b64decode(tob(encoded))
+        body = self.get('body', '')
+        if isinstance(body, (bytes, bytearray)):
+            return bytes(body)
+        return tob(body)
+
+    @property
+    def body_text(self):
+        return self.body_bytes.decode('utf8', 'replace')
+
+    @property
+    def headerlist(self):
+        return [(str(name), str(value))
+                for name, value in self.get('headers', [])]
+
+    @property
+    def status_line(self):
+        status = int(self.get('status', 200))
+        return '%d %s' % (status, HTTP_CODES.get(status, 'Unknown'))
+
+    def as_response(self):
+        return HTTPResponse(self.body_bytes, self.get('status', 200),
+                            self.headerlist)
+
+
+class PageCache:
+    """ Crash-safe, shared storage for rendered whole pages.
+
+    Each page is stored as a small JSON document named after a hash of its
+    cache key.  Writes use a temporary file, ``fsync`` and :func:`os.replace`
+    so a crash in the middle of a write leaves the previous page intact.
+    Since entries are independent files, one truncated document only loses
+    that one address; other pages keep working.
+
+    Older cache files that contain a plain string (or a JSON string) are
+    accepted as a legacy body.  Missing metadata such as status, headers and
+    timestamps is filled with defaults.
+
+    Cache misses for the same key are serialized with a thread lock plus an
+    advisory file lock.  Multiple worker processes sharing the cache directory
+    therefore render a cold page once and all read the same stored result.
+    """
+
+    VERSION = 1
+
+    def __init__(self, path=None, namespace='', ttl=None, lock_timeout=30.0,
+                 max_body_size=2 * 1024 * 1024, template_lookup=None):
+        path = path or os.environ.get('BOTTLE_PAGE_CACHE') \
+            or os.path.join(tempfile.gettempdir(), 'bottle-page-cache')
+        self.path = os.path.abspath(path)
+        self.namespace = str(namespace or '')
+        self.ttl = ttl
+        self.lock_timeout = float(lock_timeout)
+        self.max_body_size = max_body_size
+        self.template_lookup = template_lookup
+        self.quarantine_dir = os.path.join(self.path, '.quarantine')
+        os.makedirs(self.path, exist_ok=True)
+
+        self._thread_locks = {}
+        self._thread_locks_guard = threading.Lock()
+        self._stats_guard = threading.Lock()
+        self._stats = dict(hits=0, misses=0, renders=0, stores=0,
+                           invalidations=0, corrupt=0, lock_timeouts=0)
+
+    # -- public storage API ------------------------------------------------
+
+    def entry_path(self, key):
+        digest = hashlib.sha256(
+            tob(self.namespace + '\0' + str(key))).hexdigest()
+        return os.path.join(self.path, 'page-%s.json' % digest)
+
+    def key_for(self, environ, vary=None, extra=None):
+        """ Build a canonical cache key from a WSGI environment. """
+        method = environ.get('REQUEST_METHOD', 'GET').upper()
+        if method == 'HEAD':
+            method = 'GET'
+        host = environ.get('HTTP_HOST')
+        if not host:
+            host = environ.get('SERVER_NAME', '') + ':' + \
+                str(environ.get('SERVER_PORT', ''))
+        query = parse_qsl(environ.get('QUERY_STRING', ''),
+                          keep_blank_values=True)
+        query = urlencode(sorted(query, key=lambda item: (item[0], item[1])))
+        payload = {
+            'method': method,
+            'scheme': environ.get('wsgi.url_scheme', 'http'),
+            'host': host,
+            'script': environ.get('SCRIPT_NAME', ''),
+            'path': environ.get('PATH_INFO', ''),
+            'query': query,
+            'vary': self._vary_values(environ, vary),
+            'extra': extra or {},
+            'namespace': self.namespace,
+        }
+        return _page_cache_stable(payload)
+
+    def load(self, key, template=None, ttl=None, default=None):
+        """ Return a normalized entry, or *default* on miss/corruption. """
+        path = self.entry_path(key)
+        try:
+            with open(path, 'rb') as handle:
+                raw = handle.read()
+        except FileNotFoundError:
+            self._bump('misses')
+            return default
+        except OSError:
+            self._bump('misses')
+            return default
+
+        try:
+            entry = self._parse_entry(raw, key)
+        except (ValueError, TypeError) as error:
+            self._bump('corrupt')
+            self._quarantine(path, raw, error)
+            self._bump('misses')
+            return default
+
+        stored_key = entry.get('key')
+        if stored_key and str(stored_key) != str(key):
+            self._bump('invalidations')
+            self._discard(path)
+            self._bump('misses')
+            return default
+
+        stored_template = str(entry.get('template') or '')
+        if template is not None:
+            template = str(template)
+            if template and stored_template and stored_template != template:
+                self._bump('invalidations')
+                self._discard(path)
+                self._bump('misses')
+                return default
+            if template and not stored_template:
+                # Legacy documents predate template versioning.  Adopt the
+                # current fingerprint so the next template edit invalidates
+                # this entry, but keep the old body usable once.
+                entry['template'] = template
+                self.store(key, entry)
+
+        effective_ttl = self.ttl if ttl is None else ttl
+        if effective_ttl is None:
+            effective_ttl = entry.get('ttl')
+        created = entry.get('created') or 0
+        if effective_ttl is not None and created:
+            try:
+                expired = time.time() - float(created) >= float(effective_ttl)
+            except (TypeError, ValueError):
+                expired = False
+            if expired:
+                self._bump('invalidations')
+                self._discard(path)
+                self._bump('misses')
+                return default
+
+        self._bump('hits')
+        return entry
+
+    get = load
+    lookup = load
+
+    def store(self, key, body=None, status=200, headers=None, template='',
+              ttl=None, created=None):
+        """ Atomically persist a page entry and return the normalized entry. """
+        if isinstance(body, PageCacheEntry) and status == 200 \
+                and headers is None and not template:
+            entry = body
+        else:
+            entry = self.make_entry(key, body, status=status,
+                                    headers=headers, template=template,
+                                    ttl=ttl, created=created)
+        entry['key'] = str(key)
+        path = self.entry_path(key)
+        raw = json.dumps(entry, ensure_ascii=False, indent=2, sort_keys=True)
+        self._atomic_write(path, raw)
+        self._bump('stores')
+        return entry
+
+    set = store
+    save = store
+
+    def make_entry(self, key, body=None, status=200, headers=None,
+                   template='', ttl=None, created=None):
+        """ Normalize a response body and metadata into a cache entry. """
+        if isinstance(body, HTTPResponse):
+            status = body.status_code
+            headers = body.headerlist
+            body = body.body
+        elif isinstance(body, HTTPError):
+            status = body.status_code
+            headers = body.headerlist
+            body = body.body
+
+        if isinstance(body, PageCacheEntry):
+            entry = PageCache(body)
+        else:
+            entry = PageCacheEntry()
+            if isinstance(body, (bytes, bytearray)):
+                raw = bytes(body)
+                try:
+                    entry['body'] = raw.decode('utf8')
+                except UnicodeDecodeError:
+                    entry['body'] = ''
+                    entry['body_b64'] = base64.b64encode(raw).decode('ascii')
+            elif isinstance(body, str):
+                entry['body'] = body
+            elif isinstance(body, (list, tuple)) \
+                    and all(isinstance(part, (bytes, bytearray, str))
+                            for part in body):
+                if body and isinstance(body[0], (bytes, bytearray)):
+                    raw = b''.join(tob(part) for part in body)
+                else:
+                    raw = tob(''.join(touni(part) for part in body))
+                return self.make_entry(key, raw, status=status,
+                                       headers=headers, template=template,
+                                       ttl=ttl, created=created)
+            elif body is None:
+                entry['body'] = ''
+            else:
+                raise TypeError('Cannot cache response body of type %r'
+                                % type(body).__name__)
+
+        try:
+            status = int(status)
+        except (TypeError, ValueError):
+            status = 200
+        if not 100 <= status <= 999:
+            raise ValueError('Invalid HTTP status %r' % status)
+
+        headerlist = _page_cache_header_list(headers)
+        if headerlist is None:
+            raise ValueError('Invalid response headers')
+        entry['v'] = int(entry.get('v', self.VERSION))
+        entry['status'] = status
+        entry['headers'] = headerlist
+        entry['template'] = str(template or entry.get('template') or '')
+        entry['created'] = float(
+            entry.get('created', time.time()) if created is None else created)
+        if ttl is not None:
+            entry['ttl'] = float(ttl)
+        elif 'ttl' not in entry:
+            entry['ttl'] = None
+        if 'key' not in entry:
+            entry['key'] = str(key)
+        return entry
+
+    def fetch(self, key, render, template=None, ttl=None, cacheable=True,
+              **kwargs):
+        """ Return an entry, rendering it exactly once for concurrent callers.
+
+        ``render`` is a zero-argument callable returning a string, bytes or
+        :class:`HTTPResponse`.  If it returns a credential-bearing form the
+        result is returned but not persisted.
+        """
+        entry = self.load(key, template=template, ttl=ttl)
+        if entry is not None:
+            return entry
+        if cacheable is False:
+            entry = self.make_entry(key, render(), template=template,
+                                    ttl=ttl)
+            return entry
+
+        try:
+            with self.lock(key):
+                entry = self.load(key, template=template, ttl=ttl)
+                if entry is not None:
+                    return entry
+                self._bump('renders')
+                entry = self.make_entry(key, render(), template=template,
+                                        ttl=ttl)
+                if self._may_store(entry, cacheable):
+                    self.store(key, entry)
+                return entry
+        except PageCacheLockTimeout:
+            self._bump('lock_timeouts')
+            return self.make_entry(key, render(), template=template,
+                                   ttl=ttl)
+
+    get_or_render = fetch
+    render = fetch
+
+    def fetch_response(self, key, render, **kwargs):
+        """ Like :meth:`fetch`, but return an :class:`HTTPResponse`. """
+        return self.fetch(key, render, **kwargs).as_response()
+
+    @contextlib.contextmanager
+    def lock(self, key, timeout=None):
+        """ Context manager that serializes renders for a single key. """
+        timeout = self.lock_timeout if timeout is None else float(timeout)
+
+        local = self._thread_lock(key)
+        if not local.acquire(timeout=timeout):
+            raise PageCacheLockTimeout(
+                'Timed out waiting for local page cache lock')
+        try:
+            with self._file_lock(key, timeout):
+                yield
+        finally:
+            local.release()
+
+    def clear(self):
+        """ Remove all page documents (the quarantine is left untouched). """
+        for name in os.listdir(self.path):
+            if not name.startswith('page-') or not name.endswith('.json'):
+                continue
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(self.path, name))
+
+    def invalidate(self, key):
+        """ Forget one page.  Other pages and the quarantine are untouched. """
+        self._discard(self.entry_path(key))
+
+    delete = invalidate
+
+    def __getitem__(self, key):
+        entry = self.load(key)
+        if entry is None:
+            raise KeyError(key)
+        return entry
+
+    def __setitem__(self, key, value):
+        if isinstance(value, dict) and not isinstance(value, PageCacheEntry):
+            value = self.make_entry(
+                key, value.get('body', ''),
+                status=value.get('status', 200),
+                headers=value.get('headers'),
+                template=value.get('template', ''),
+                ttl=value.get('ttl'))
+        self.store(key, value)
+
+    def __delitem__(self, key):
+        self.invalidate(key)
+
+    def __contains__(self, key):
+        return self.load(key) is not None
+
+    def keys(self):
+        for entry in self.entries():
+            if entry.get('key') is not None:
+                yield entry['key']
+
+    def items(self):
+        for entry in self.entries():
+            if entry.get('key') is not None:
+                yield entry['key'], entry
+
+    def entries(self):
+        """ Yield every readable entry in the cache directory. """
+        for name in sorted(os.listdir(self.path)):
+            if not name.startswith('page-') or not name.endswith('.json'):
+                continue
+            path = os.path.join(self.path, name)
+            try:
+                with open(path, 'rb') as handle:
+                    raw = handle.read()
+                entry = self._parse_entry(raw, None)
+            except (OSError, ValueError, TypeError):
+                continue
+            yield entry
+
+    def stats(self):
+        """ Return a snapshot of cache counters. """
+        with self._stats_guard:
+            return dict(self._stats)
+
+    def _bump(self, name):
+        with self._stats_guard:
+            self._stats[name] = self._stats.get(name, 0) + 1
+
+    # -- normalization -----------------------------------------------------
+
+    def _parse_entry(self, raw, key):
+        try:
+            text = raw.decode('utf8')
+        except UnicodeDecodeError:
+            text = None
+
+        if text is not None:
+            stripped = text.lstrip()
+            if stripped.startswith(('{', '[', '"')):
+                try:
+                    document = json.loads(text)
+                except ValueError as error:
+                    raise ValueError('Invalid page cache JSON: %s' % error)
+                if isinstance(document, list):
+                    if not all(isinstance(part, str) for part in document):
+                        raise ValueError('Legacy list entries must be strings')
+                    document = ''.join(document)
+            else:
+                # Legacy format: one plain-text body per file.
+                document = text
+        else:
+            document = {'body_b64': base64.b64encode(raw).decode('ascii')}
+
+        if isinstance(document, str):
+            entry = PageCacheEntry(body=document)
+        elif isinstance(document, dict):
+            entry = PageCacheEntry(document)
+            if 'body' not in entry and 'body_b64' not in entry:
+                for alias in ('html', 'content', 'text', 'data', 'value',
+                              'page'):
+                    if alias in document:
+                        entry['body'] = document[alias]
+                        break
+            if 'body' in entry and not isinstance(
+                    entry['body'], (str, bytes, bytearray)) \
+                    and 'body_b64' not in entry:
+                raise ValueError('Page body must be text or bytes')
+        else:
+            raise ValueError('Page cache entry must be an object or string')
+
+        entry.setdefault('v', 0)
+        entry.setdefault('status', document.get('status_code', 200)
+                         if isinstance(document, dict) else 200)
+        if isinstance(document, dict):
+            if 'headers' in document:
+                entry['headers'] = document['headers']
+            elif 'header' in document:
+                entry['headers'] = document['header']
+        entry.setdefault('template', document.get('template_version', '')
+                         if isinstance(document, dict) else '')
+        entry.setdefault('created', document.get('created_at', 0)
+                         if isinstance(document, dict) else 0)
+        entry.setdefault('ttl', None)
+        entry.setdefault('key', key or document.get('key')
+                         if isinstance(document, dict) else key)
+
+        headerlist = _page_cache_header_list(entry.get('headers'))
+        if headerlist is None:
+            raise ValueError('Invalid page cache headers')
+        entry['headers'] = headerlist
+
+        try:
+            status = entry.get('status', 200)
+            if isinstance(status, str):
+                status = int(status.split(None, 1)[0])
+            status = int(status)
+        except (TypeError, ValueError):
+            raise ValueError('Invalid page cache status')
+        if not 100 <= status <= 999:
+            raise ValueError('Invalid page cache status')
+        entry['status'] = status
+
+        if entry.get('body_b64'):
+            try:
+                base64.b64decode(tob(entry['body_b64']), validate=True)
+            except Exception:
+                raise ValueError('Invalid base64 page body')
+        elif not isinstance(entry.get('body', ''), str):
+            raise ValueError('Page body must be text')
+
+        try:
+            entry['created'] = float(entry.get('created') or 0)
+        except (TypeError, ValueError):
+            entry['created'] = 0
+        if entry.get('ttl') is not None:
+            try:
+                entry['ttl'] = float(entry['ttl'])
+            except (TypeError, ValueError):
+                raise ValueError('Invalid page cache ttl')
+        try:
+            entry['v'] = int(entry.get('v') or 0)
+        except (TypeError, ValueError):
+            entry['v'] = 0
+        return entry
+
+    # -- cacheability ------------------------------------------------------
+
+    def _may_store(self, entry, cacheable=True):
+        body = entry.body_bytes
+        if self.max_body_size and len(body) > self.max_body_size:
+            return False
+        if _page_cache_headers_are_private(entry.headerlist):
+            return False
+        if _page_cache_body_is_private(body):
+            return False
+        if cacheable is None:
+            return True
+        if callable(cacheable):
+            try:
+                return bool(cacheable(entry))
+            except TypeError:
+                return bool(cacheable(body, entry.headerlist))
+        return bool(cacheable)
+
+    # -- locking -----------------------------------------------------------
+
+    def _thread_lock(self, key):
+        with self._thread_locks_guard:
+            lock = self._thread_locks.get(key)
+            if lock is None:
+                lock = self._thread_locks[key] = threading.Lock()
+            return lock
+
+    def _vary_values(self, environ, vary):
+        if not vary:
+            return []
+        if isinstance(vary, str):
+            vary = [vary]
+        if isinstance(vary, dict):
+            vary = vary.items()
+        values = []
+        for spec in vary:
+            source, name = 'query', spec
+            if isinstance(spec, (tuple, list)) and len(spec) == 2:
+                source, name = spec
+            source, name = str(source).lower(), str(name)
+            if source == 'header':
+                key = 'HTTP_' + name.upper().replace('-', '_')
+                value = environ.get(key, '')
+            elif source == 'cookie':
+                value = ''
+                for part in environ.get('HTTP_COOKIE', '').split(';'):
+                    cookie_name, sep, cookie_value = part.partition('=')
+                    if sep and cookie_name.strip() == name:
+                        value = cookie_value.strip()
+                        break
+            else:
+                value = ''
+                for query_name, query_value in parse_qsl(
+                        environ.get('QUERY_STRING', ''), keep_blank_values=True):
+                    if query_name == name:
+                        value = query_value
+                        break
+            values.append([source, name, value])
+        return values
+
+    @contextlib.contextmanager
+    def _file_lock(self, key, timeout):
+        lock_path = self.entry_path(key) + '.lock'
+        directory = os.path.dirname(lock_path) or '.'
+        os.makedirs(directory, exist_ok=True)
+        handle = open(lock_path, 'a+b')
+        deadline = time.time() + timeout
+        try:
+            if fcntl is not None:
+                while True:
+                    try:
+                        fcntl.flock(handle.fileno(),
+                                    fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except (BlockingIOError, OSError):
+                        if time.time() >= deadline:
+                            raise PageCacheLockTimeout(
+                                'Timed out waiting for shared page cache lock')
+                        time.sleep(0.005)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                while True:
+                    try:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.time() >= deadline:
+                            raise PageCacheLockTimeout(
+                                'Timed out waiting for shared page cache lock')
+                        time.sleep(0.005)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(OSError):
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:  # pragma: no cover - exotic platforms
+                marker = lock_path + '.exclusive'
+                while True:
+                    try:
+                        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    except FileExistsError:
+                        try:
+                            age = time.time() - os.stat(marker).st_mtime
+                        except OSError:
+                            age = 0
+                        if age > max(timeout, 60):
+                            with contextlib.suppress(OSError):
+                                os.unlink(marker)
+                        if time.time() >= deadline:
+                            raise PageCacheLockTimeout(
+                                'Timed out waiting for page cache lock')
+                        time.sleep(0.01)
+                        continue
+                    try:
+                        os.write(fd, tob('%d %f' % (os.getpid(), time.time())))
+                        os.close(fd)
+                        yield
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.unlink(marker)
+                    break
+        finally:
+            handle.close()
+
+    # -- files -------------------------------------------------------------
+
+    def _atomic_write(self, path, text):
+        directory = os.path.dirname(path) or '.'
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix='.page-cache-', suffix='.tmp', dir=directory)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf8') as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            with contextlib.suppress(OSError):
+                dir_fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+
+    def _discard(self, path):
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+    def _quarantine(self, path, raw, error):
+        """ Keep one broken document without touching any other entry. """
+        with contextlib.suppress(OSError):
+            os.makedirs(self.quarantine_dir, exist_ok=True)
+            stamp = '%s-%d-%d' % (
+                datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f'),
+                os.getpid(), threading.get_ident())
+            target = os.path.join(
+                self.quarantine_dir,
+                '%s-%s.pagecache' % (os.path.basename(path), stamp))
+            with open(target, 'wb') as handle:
+                handle.write(raw)
+            with open(target + '.reason', 'w', encoding='utf8') as handle:
+                handle.write('%s: %s\n' % (type(error).__name__, error))
+            self._discard(path)
+
+
+class PageCachePlugin:
+    """ Bottle plugin that reuses complete rendered pages.
+
+    Install it with an explicit shared path when several worker processes or
+    nodes must see the same pages::
+
+        app.install(PageCachePlugin(
+            path='/shared/bottle-page-cache',
+            namespace='articles'))
+
+    GET and HEAD routes are cached by default.  Set ``cache=False`` on a
+    route to opt out, or ``cache_ttl``/``cache_vary``/``cache_template`` to
+    control an individual page.  Requests carrying authentication data and
+    responses containing one-time form credentials are always rendered live.
+    """
+
+    name = 'page_cache'
+    api = 2
+
+    def __init__(self, path=None, cache=None, namespace='', ttl=None,
+                 methods=('GET', 'HEAD'), auto=True, vary=None, template=None,
+                 template_lookup=None, cacheable=None, cache_errors=False,
+                 max_body_size=2 * 1024 * 1024, lock_timeout=30.0):
+        if isinstance(cache, str) and not namespace:
+            namespace, cache = cache, None
+        self.cache = cache or PageCache(
+            path=path, namespace=namespace, ttl=ttl,
+            template_lookup=template_lookup,
+            max_body_size=max_body_size, lock_timeout=lock_timeout)
+        self.auto = auto
+        self.methods = tuple(method.upper() for method in methods)
+        self.vary = vary
+        self.template = template
+        self.template_lookup = template_lookup
+        self.cacheable = cacheable
+        self.cache_errors = cache_errors
+        self._template_versions = {}
+
+    def setup(self, app):
+        self.app = app
+
+    def apply(self, callback, route):
+        if route.method.upper() not in self.methods:
+            return callback
+        if not self._route_enabled(route):
+            return callback
+
+        @functools.wraps(callback)
+        def wrapper(*args, **kwargs):
+            environ = request.environ
+            if request.method not in self.methods:
+                return callback(*args, **kwargs)
+            if _page_cache_request_is_private(environ):
+                return callback(*args, **kwargs)
+
+            template = self._template_for_route(route)
+            key = self._key_for(route, template)
+            ttl = self._ttl_for(route)
+            cacheable = self._cacheable_for(route)
+
+            entry = self.cache.load(key, template=template, ttl=ttl)
+            if entry is not None:
+                self._apply_entry(entry)
+                return entry.body_bytes
+
+            try:
+                with self.cache.lock(key):
+                    entry = self.cache.load(
+                        key, template=template, ttl=ttl)
+                    if entry is not None:
+                        self._apply_entry(entry)
+                        return entry.body_bytes
+
+                    self.cache._bump('renders')
+                    result = callback(*args, **kwargs)
+                    result = self._render_route_result(result, route)
+                    entry = self._entry_for_result(
+                        key, result, template, ttl)
+                    if entry is not None \
+                            and self.cache._may_store(entry, cacheable):
+                        self.cache.store(key, entry)
+                    return result
+            except PageCacheLockTimeout:
+                self.cache._bump('lock_timeouts')
+                result = callback(*args, **kwargs)
+                result = self._render_route_result(result, route)
+                entry = self._entry_for_result(key, result, template, ttl)
+                if entry is not None \
+                        and self.cache._may_store(entry, cacheable):
+                    self.cache.store(key, entry)
+                return result
+
+        return wrapper
+
+    def _route_enabled(self, route):
+        configured = route.config.get('cache')
+        if configured is False:
+            return False
+        if configured is True:
+            return True
+        if isinstance(configured, (int, float)) \
+                and not isinstance(configured, bool):
+            return True
+        return self.auto
+
+    def _ttl_for(self, route):
+        configured = route.config.get('cache_ttl')
+        if configured is not None:
+            return configured
+        configured = route.config.get('cache')
+        if isinstance(configured, (int, float)) \
+                and not isinstance(configured, bool):
+            return configured
+        return self.cache.ttl
+
+    def _cacheable_for(self, route):
+        configured = route.config.get('cacheable')
+        return configured if configured is not None else self.cacheable
+
+    def _vary_for(self, route):
+        configured = route.config.get('cache_vary')
+        return configured if configured is not None else self.vary
+
+    def _key_for(self, route, template):
+        custom = route.config.get('cache_key')
+        if callable(custom):
+            value = custom()
+        elif custom is not None:
+            value = custom
+        else:
+            value = self.cache.key_for(
+                request.environ, vary=self._vary_for(route),
+                extra={'rule': route.rule,
+                       'mount': request.environ.get('SCRIPT_NAME', ''),
+                       'template': template})
+        return str(value)
+
+    def _template_for_route(self, route):
+        fingerprint = _page_cache_template_for_route(
+            route, default_lookup=self.template_lookup)
+        if not fingerprint and self.template is not None:
+            fingerprint = page_template_fingerprint(
+                self.template, lookup=self.template_lookup)
+        previous = self._template_versions.get(id(route))
+        if previous is not None and previous != fingerprint:
+            # Bottle keeps compiled templates in TEMPLATES.  A changed
+            # template must not be hidden behind that process-local cache.
+            TEMPLATES.clear()
+            old_key = self.cache.key_for(
+                request.environ, vary=self._vary_for(route),
+                extra={'rule': route.rule,
+                       'mount': request.environ.get('SCRIPT_NAME', ''),
+                       'template': previous})
+            self.cache.invalidate(old_key)
+            self.cache._bump('invalidations')
+        self._template_versions[id(route)] = fingerprint
+        return fingerprint
+
+    def _render_route_result(self, result, route):
+        """ Mirror the built-in ``view`` plugin for cacheable dict results. """
+        spec = route.config.get('template')
+        if not spec:
+            return result
+        if isinstance(spec, (tuple, list)) and spec \
+                and isinstance(spec[0], str):
+            name = spec[0]
+            defaults = spec[1] if len(spec) > 1 else {}
+        else:
+            name, defaults = spec, {}
+
+        lookup = route.config.get('cache_template_lookup') \
+            or route.config.get('template_lookup') or self.template_lookup
+        settings = {'template_lookup': lookup} if lookup else {}
+        if isinstance(result, (dict, DictMixin)):
+            values = dict(defaults or {})
+            values.update(result)
+            return template(name, **dict(settings, **values))
+        if result is None:
+            return template(name, **dict(settings, **(defaults or {})))
+        return result
+
+    def _entry_for_result(self, key, result, template, ttl):
+        if isinstance(result, HTTPResponse):
+            body = result.body
+            status = result.status_code
+            headers = result.headerlist
+        else:
+            body = result
+            status = response.status_code
+            headers = response.headerlist
+
+        if isinstance(body, (dict, DictMixin)) or hasattr(body, 'read'):
+            return None
+        if not isinstance(body, (str, bytes, bytearray, list, tuple)):
+            return None
+        if isinstance(body, (list, tuple)) and not all(
+                isinstance(part, (str, bytes, bytearray)) for part in body):
+            return None
+
+        try:
+            entry = self.cache.make_entry(
+                key, body, status=status, headers=headers,
+                template=template, ttl=ttl)
+        except TypeError:
+            return None
+        if not self.cache_errors and int(entry.get('status', 200)) >= 500:
+            return None
+        return entry
+
+    @staticmethod
+    def _apply_entry(entry):
+        response._headers = {}
+        response._cookies = None
+        response.status = int(entry.get('status', 200))
+        for name, value in entry.headerlist:
+            response.add_header(name, value)
+
+
+class PageCacheMiddleware:
+    """ WSGI middleware variant of :class:`PageCachePlugin`.
+
+    This caches the final status, headers and body emitted by the wrapped
+    application, including responses created by error handlers.  It is useful
+    when the page is produced by middleware or by a callback that does not use
+    Bottle's template plugin.
+    """
+
+    def __init__(self, app, path=None, cache=None, namespace='', ttl=None,
+                 methods=('GET', 'HEAD'), vary=None, template=None,
+                 template_lookup=None, cacheable=None, cache_errors=False,
+                 max_body_size=2 * 1024 * 1024, lock_timeout=30.0):
+        self.app = app
+        self.cache = cache or PageCache(
+            path=path, namespace=namespace, ttl=ttl,
+            template_lookup=template_lookup,
+            max_body_size=max_body_size, lock_timeout=lock_timeout)
+        self.methods = tuple(method.upper() for method in methods)
+        self.vary = vary
+        self.template = template
+        self.template_lookup = template_lookup
+        self.cacheable = cacheable
+        self.cache_errors = cache_errors
+        self._template_versions = {}
+
+    def __call__(self, environ, start_response):
+        method = environ.get('REQUEST_METHOD', 'GET').upper()
+        if method not in self.methods:
+            return self.app(environ, start_response)
+        if _page_cache_request_is_private(environ):
+            return self.app(environ, start_response)
+
+        template = self._template_for(environ)
+        key = self.cache.key_for(
+            environ, vary=self.vary,
+            extra={'mount': environ.get('SCRIPT_NAME', ''),
+                   'template': template})
+        ttl = self.cache.ttl
+
+        def render():
+            captured = {}
+            writes = []
+
+            def write(data):
+                writes.append(tob(data))
+
+            def capture(status, headers, exc_info=None):
+                captured['status'] = status
+                captured['headers'] = headers
+                captured['exc_info'] = exc_info
+                return write
+
+            iterable = self.app(environ, capture)
+            chunks = list(writes)
+            try:
+                for part in iterable:
+                    chunks.append(tob(part))
+            finally:
+                close = getattr(iterable, 'close', None)
+                if close:
+                    close()
+
+            status = captured.get('status', '200 OK')
+            try:
+                code = int(str(status).split(None, 1)[0])
+            except (TypeError, ValueError):
+                code = 500
+            return HTTPResponse(
+                b''.join(chunks), code, captured.get('headers', []))
+
+        def cacheable(entry):
+            if not self.cache_errors \
+                    and int(entry.get('status', 200)) >= 500:
+                return False
+            if callable(self.cacheable):
+                try:
+                    return bool(self.cacheable(entry))
+                except TypeError:
+                    return bool(self.cacheable())
+            if self.cacheable is False:
+                return False
+            return True
+
+        entry = self.cache.fetch(
+            key, render, template=template, ttl=ttl, cacheable=cacheable)
+        start_response(entry.status_line, entry.headerlist)
+        if method == 'HEAD':
+            return []
+        return [entry.body_bytes]
+
+    def _template_for(self, environ):
+        if self.template is not None:
+            if callable(self.template):
+                fingerprint = page_template_fingerprint(
+                    self.template(environ), lookup=self.template_lookup)
+            else:
+                fingerprint = page_template_fingerprint(
+                    self.template, lookup=self.template_lookup)
+            return fingerprint
+
+        if isinstance(self.app, Bottle):
+            try:
+                route, _ = self.app.match(environ)
+            except Exception:
+                return ''
+            fingerprint = _page_cache_template_for_route(
+                route, default_lookup=self.template_lookup)
+            previous = self._template_versions.get(id(route))
+            if previous is not None and previous != fingerprint:
+                TEMPLATES.clear()
+                old_key = self.cache.key_for(
+                    environ, vary=self.vary,
+                    extra={'mount': environ.get('SCRIPT_NAME', ''),
+                           'template': previous})
+                self.cache.invalidate(old_key)
+                self.cache._bump('invalidations')
+            self._template_versions[id(route)] = fingerprint
+            return fingerprint
+        return ''
+
+
+#: Short aliases for common application imports.
+CachePlugin = PageCachePlugin
+PageCacheStore = PageCache
+
 
 ###############################################################################
 # Constants and Globals ########################################################

@@ -54,6 +54,10 @@ Release 0.14 (in development)
 .. rubric:: New features
 
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
+* Added :class:`PageCache`, :class:`PageCachePlugin` and
+  :class:`PageCacheMiddleware` for sharing rendered pages between workers and
+  nodes, invalidating them when templates change, and keeping one-time forms
+  out of the cache.
 
 
 Release 0.13
